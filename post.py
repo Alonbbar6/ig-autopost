@@ -211,10 +211,11 @@ def main():
     rows = load_rows()
     today = datetime.now(TZ).date().isoformat()
     due = [r for r in rows if r["date"] <= today and r["posted"].strip().lower() != "yes"]
-    if DRY_RUN:                                   # a dry run also reports which accounts are connected
-        for account in sorted({DEFAULT_ACCOUNT} | {account_of(r) for r in rows}):
-            if os.environ.get(token_env(account)):
-                resolve_account(account)
+    if DRY_RUN:                                   # a dry run also reports every connected account
+        global TOKEN
+        for name in sorted(k for k, v in os.environ.items() if (k == "IG_TOKEN" or k.startswith("IG_TOKEN_")) and v):
+            TOKEN = os.environ[name]
+            print(f"{name} is connected to @{api('GET', 'me', fields='user_id,username')['username']}")
     if not due:
         print(f"Nothing due on {today}.")
         return
