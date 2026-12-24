@@ -24,7 +24,18 @@ VIDEO_BASE_URL = os.environ.get("VIDEO_BASE_URL", "").rstrip("/") or IMAGE_BASE_
 MAX_CAPTION = 2200
 MAX_HASHTAGS = 30
 MAX_CAROUSEL = 10
-FIELDS = ["date", "headline", "subline", "caption", "image", "posted", "media_id", "permalink"]
+FIELDS = ["date", "headline", "subline", "caption", "image", "posted", "media_id", "permalink", "account"]
+# The account column says which Instagram a post goes to. Blank means the main one (IG_TOKEN).
+# Any other name, e.g. "prioritytaskmanager", uses the secret IG_TOKEN_<NAME IN CAPITALS>.
+DEFAULT_ACCOUNT = ""
+
+
+def account_of(row):
+    return (row.get("account") or "").strip().lstrip("@").lower()
+
+
+def token_env(account):
+    return "IG_TOKEN" if account == DEFAULT_ACCOUNT else "IG_TOKEN_" + "".join(c if c.isalnum() else "_" for c in account.upper())
 
 
 def load_rows():
@@ -138,29 +149,24 @@ def publish(image_urls, caption):
     return api("POST", f"{IG_USER_ID}/media_publish", creation_id=creation_id)["id"]
 
 
-def resolve_account():
-    """Use the account the token belongs to, so a stale IG_USER_ID secret can't break posting."""
-    global IG_USER_ID
+def resolve_account(account):
+    """Log in as `account`. Returns False (and posts nothing) if its token is missing or belongs to another account."""
+    global IG_USER_ID, TOKEN
+    TOKEN = os.environ.get(token_env(account), "")
+    label = f"@{account}" if account else "the main account"
+    if not TOKEN:
+        print(f"::warning::No {token_env(account)} secret, so posts for {label} are waiting.")
+        return False
     me = api("GET", "me", fields="user_id,username")
-    if IG_USER_ID and IG_USER_ID != str(me["user_id"]):
-        print(f"IG_USER_ID secret doesn't match the token; posting as @{me['username']} (the token's account).")
+    if account and me["username"].lower() != account:
+        print(f"::error::{token_env(account)} belongs to @{me['username']}, not @{account}. Nothing posted for @{account}.")
+        return False
     IG_USER_ID = str(me["user_id"])
     print(f"Posting as @{me['username']}")
+    return True
 
 
-def main():
-    if not DRY_RUN and not (TOKEN and IMAGE_BASE_URL):
-        sys.exit("Set IG_TOKEN and IMAGE_BASE_URL (or DRY_RUN=1)")
-    if not DRY_RUN:
-        resolve_account()
-
-    rows = load_rows()
-    today = datetime.now(TZ).date().isoformat()
-    due = [r for r in rows if r["date"] <= today and r["posted"].strip().lower() != "yes"]
-    if not due:
-        print(f"Nothing due on {today}.")
-        return
-    row = due[0]
+def post_row(rows, row):
     validate(row)
 
     files = image_files(row)
@@ -195,7 +201,30 @@ def main():
     row["media_id"] = media_id
     row["permalink"] = api("GET", media_id, fields="permalink").get("permalink", "")
     save_rows(rows)
-    git_push(f"posted {row['date']}")
+    git_push(f"posted {row['date']}" + (f" to @{account_of(row)}" if account_of(row) else ""))
+
+
+def main():
+    if not DRY_RUN and not IMAGE_BASE_URL:
+        sys.exit("Set IMAGE_BASE_URL (or DRY_RUN=1)")
+
+    rows = load_rows()
+    today = datetime.now(TZ).date().isoformat()
+    due = [r for r in rows if r["date"] <= today and r["posted"].strip().lower() != "yes"]
+    if DRY_RUN:                                   # a dry run also reports which accounts are connected
+        for account in sorted({DEFAULT_ACCOUNT} | {account_of(r) for r in rows}):
+            if os.environ.get(token_env(account)):
+                resolve_account(account)
+    if not due:
+        print(f"Nothing due on {today}.")
+        return
+    # One post per account per run, oldest first.
+    first = {}
+    for r in due:
+        first.setdefault(account_of(r), r)
+    for account, row in first.items():
+        if DRY_RUN or resolve_account(account):
+            post_row(rows, row)
 
 
 if __name__ == "__main__":

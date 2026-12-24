@@ -51,3 +51,20 @@ add, edit, delete and reorder carousel images, preview posts like Instagram, sta
 ("Post next due now" or "Dry run") and see recent runs. Each save is one commit to posts.csv
 (plus any uploaded JPEGs in posts/), so the CLI scripts above keep working side by side.
 After editing on the website, run git pull here before using add_post.py.
+
+## Posting to a second Instagram account
+The `account` column in posts.csv says which Instagram a post goes to. Blank means the main
+account (the IG_TOKEN secret). Any other username uses its own secret, named IG_TOKEN_ plus the
+username in capitals, for example IG_TOKEN_PRIORITYTASKMANAGER for @prioritytaskmanager.
+
+To connect one:
+1. The account must be a Business or Creator account.
+2. In the Meta developer app: Instagram > API setup with Instagram login > Generate access
+   tokens > Add account, log in as that account, then Generate token.
+3. Save it: `gh secret set IG_TOKEN_PRIORITYTASKMANAGER -R Alonbbar6/ig-autopost` and paste the token.
+4. A new username also needs one line in .github/workflows/post.yml (both jobs), next to the others.
+5. Run the workflow with "Dry run" ticked. It prints "Posting as @name" for every connected account.
+
+Add a post for it with `python3 add_post.py ... --account prioritytaskmanager`.
+Each run posts at most one due post per account. If a token is missing, or belongs to a different
+account than the row names, that post waits and nothing goes to the wrong account.
