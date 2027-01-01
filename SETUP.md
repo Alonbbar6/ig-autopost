@@ -35,15 +35,40 @@ prints the image URL without posting. Then run it again without dry run to reall
   (caption over 2200 chars, more than 30 hashtags, missing image files).
 - Push to GitHub (git add -A && git commit -m "new posts" && git push), or edit posts.csv on GitHub.
 
-posts.csv columns: date, headline, subline, caption, image, posted, media_id.
+posts.csv columns: date, headline, subline, caption, image, posted, media_id, permalink, account.
 - Leave image blank to auto-generate a branded thumbnail from the headline and subline.
 - Or put your own JPEGs in posts/ and write the path in the image column.
 - For a carousel (up to 10 images), separate paths with |, e.g. posts/a.jpg|posts/b.jpg
 - One post per run, oldest due first. Dates are Miami time.
 
-It posts at 16:17 UTC: 12:17pm Miami in summer, 11:17am in winter.
+## When it posts
+11:17am Miami time, one post per account per day. Change `POST_AT` in .github/workflows/post.yml
+to move it. GitHub starts timers hours late, so the timer runs every hour from early morning, and
+the first run to arrive on a day with a post waits for the time. If none arrives before then, the
+post goes out on the first one after. "Post What Is Due Now" in PTM (or Run workflow) posts right away.
+
+To keep a post back, put `hold` in its posted column. Clear it to let the post go.
+
 If a run publishes but fails to save, the next run sees the caption is already on Instagram and
 just marks the row as posted instead of posting twice.
+
+## When something breaks
+Every timer run logs in to each account without posting, even with nothing due. If a login stops
+working, or a post fails, it opens an issue in this repo assigned to you, and GitHub emails you about
+it if your GitHub notifications are on. The issue closes by itself once it works again. One broken
+account never stops the others.
+
+## Replace a key
+Needed when an issue says an account can't post. Changing your Instagram password also does it.
+1. Meta developer app > Instagram > API setup with Instagram login > Generate token, next to the account.
+   The app needs the instagram_business_content_publish permission, or the key can read but not post.
+2. This repo > Settings > Secrets and variables > Actions > the pencil next to IG_TOKEN (or
+   IG_TOKEN_<ACCOUNT>). Paste the key and save. This works in a phone's browser too.
+3. Actions > Instagram autopost > Run workflow with "Dry run" ticked. It says "can post as @name".
+
+## Let keys renew
+A key lasts about 60 days. The workflow renews them on the 1st and 15th, but it can only save the
+renewed key with the GH_PAT secret from step 2.3 above. Without it you replace each key by hand.
 
 ## Managing from the portfolio admin
 Your portfolio has a private page at /admin (password login) that edits this repo for you:
@@ -63,7 +88,7 @@ To connect one:
    tokens > Add account, log in as that account, then Generate token.
 3. Save it: `gh secret set IG_TOKEN_PRIORITYTASKMANAGER -R Alonbbar6/ig-autopost` and paste the token.
 4. A new username also needs one line in .github/workflows/post.yml (both jobs), next to the others.
-5. Run the workflow with "Dry run" ticked. It prints "Posting as @name" for every connected account.
+5. Run the workflow with "Dry run" ticked. It prints "can post as @name" for every connected account.
 
 Add a post for it with `python3 add_post.py ... --account prioritytaskmanager`.
 Each run posts at most one due post per account. If a token is missing, or belongs to a different

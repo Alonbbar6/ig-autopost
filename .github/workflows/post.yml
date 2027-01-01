@@ -2,30 +2,68 @@ name: Instagram autopost
 
 on:
   schedule:
-    # 16:17 UTC = 12:17pm Miami in summer (EDT), 11:17am in winter (EST)
-    - cron: "17 16 * * *"
+    # GitHub starts timers hours late (2 to 15 hours in Oct to Dec 2026), so one run a day can't hit
+    # a time. These start early; the first one to arrive on a day with a post waits until POST_AT.
+    - cron: "23 7-23 * * *"
     - cron: "41 12 1,15 * *"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run (make the thumbnail but don't post)"
+        description: "Dry run (check the logins and the queue, but don't post)"
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
-# Never let two runs post at the same time.
-concurrency:
-  group: ig-autopost
-  cancel-in-progress: false
+env:
+  POST_AT: "11:17" # Miami time
+  MAIN_ACCOUNT: bardaleslabs
 
 jobs:
-  post:
-    if: github.event.schedule != '41 12 1,15 * *'
+  # Checks every login each time, even with nothing due, so a dead key shows up before a post needs it.
+  wait:
+    if: github.event_name == 'schedule' && github.event.schedule != '41 12 1,15 * *'
     runs-on: ubuntu-latest
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: ig-wait
+      cancel-in-progress: false
+    outputs:
+      post: ${{ steps.gate.outputs.post }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }} # the queue as it is now, not when the run was created
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests pillow
+      - id: gate
+        run: python post.py --gate
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          IG_TOKEN_PRIORITYTASKMANAGER: ${{ secrets.IG_TOKEN_PRIORITYTASKMANAGER }}
+          ALERT_TOKEN: ${{ github.token }}
+
+  post:
+    needs: wait
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.wait.outputs.post == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    # Never let two runs post at the same time.
+    concurrency:
+      group: ig-autopost
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -37,10 +75,15 @@ jobs:
           IMAGE_BASE_URL: https://raw.githubusercontent.com/${{ github.repository }}/main
           VIDEO_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          # A dry run changes nothing anywhere, so it doesn't open or close alerts.
+          ALERT_TOKEN: ${{ !inputs.dry_run && github.token || '' }}
 
   refresh-token:
     if: github.event.schedule == '41 12 1,15 * *'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -52,3 +95,4 @@ jobs:
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
           IG_TOKEN_PRIORITYTASKMANAGER: ${{ secrets.IG_TOKEN_PRIORITYTASKMANAGER }}
           GH_TOKEN: ${{ secrets.GH_PAT }}
+          ALERT_TOKEN: ${{ github.token }}

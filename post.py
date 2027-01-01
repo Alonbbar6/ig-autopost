@@ -1,4 +1,12 @@
+"""Posts what is due in posts.csv.
+
+  python post.py          post now: the oldest due post of each account
+  python post.py --gate   (used by the daily timer) check every login, then wait for the posting time
+
+Rows wait in the queue until their date. Put "hold" in the posted column to keep one back.
+"""
 import csv
+import json
 import os
 import subprocess
 import sys
@@ -9,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from alerts import clear, report
 from make_thumb import make_thumb
 
 API = "https://graph.instagram.com/v21.0"
@@ -21,6 +30,15 @@ IMAGE_BASE_URL = os.environ.get("IMAGE_BASE_URL", "").rstrip("/")
 # raw.githubusercontent.com serves .mp4 as application/octet-stream, so videos come from GitHub Pages.
 VIDEO_BASE_URL = os.environ.get("VIDEO_BASE_URL", "").rstrip("/") or IMAGE_BASE_URL
 
+# The timer posts at this Miami time. GitHub starts timers hours late, so it starts early and waits.
+POST_AT = os.environ.get("POST_AT", "11:17")
+MAX_WAIT = 5 * 3600
+SCHEDULED = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+# The day each account last posted, so the hourly timer never posts twice in a day.
+LAST_POSTED = Path("last_posted.json")
+# The username IG_TOKEN must belong to, so the main posts can't go out on another account.
+MAIN_ACCOUNT = os.environ.get("MAIN_ACCOUNT", "").strip().lstrip("@").lower()
+
 MAX_CAPTION = 2200
 MAX_HASHTAGS = 30
 MAX_CAROUSEL = 10
@@ -30,8 +48,17 @@ FIELDS = ["date", "headline", "subline", "caption", "image", "posted", "media_id
 DEFAULT_ACCOUNT = ""
 
 
+class PostError(Exception):
+    """One account's post or login failed. The other accounts still go ahead."""
+
+
+def label_of(account):
+    return f"@{account or MAIN_ACCOUNT}" if account or MAIN_ACCOUNT else "the main account"
+
+
 def account_of(row):
-    return (row.get("account") or "").strip().lstrip("@").lower()
+    name = (row.get("account") or "").strip().lstrip("@").lower()
+    return DEFAULT_ACCOUNT if name == MAIN_ACCOUNT else name
 
 
 def token_env(account):
@@ -74,25 +101,25 @@ def api(method, path, **params):
     else:
         r = requests.post(f"{API}/{path}", data=params, timeout=60)
     if not r.ok:
-        sys.exit(f"Instagram API error on {path}: {r.status_code} {r.text}")
+        raise PostError(f"Instagram API error on {path}: {r.status_code} {r.text}")
     return r.json()
 
 
 def validate(row):
     caption = row["caption"]
     if len(caption) > MAX_CAPTION:
-        sys.exit(f"{row['date']}: caption is {len(caption)} chars, Instagram allows {MAX_CAPTION}")
+        raise PostError(f"{row['date']}: caption is {len(caption)} chars, Instagram allows {MAX_CAPTION}")
     tags = caption.count("#")
     if tags > MAX_HASHTAGS:
-        sys.exit(f"{row['date']}: caption has {tags} hashtags, Instagram allows {MAX_HASHTAGS}")
+        raise PostError(f"{row['date']}: caption has {tags} hashtags, Instagram allows {MAX_HASHTAGS}")
 
 
 def image_files(row):
     files = [p.strip() for p in row["image"].split("|") if p.strip()]
     if len(files) > MAX_CAROUSEL:
-        sys.exit(f"{row['date']}: {len(files)} images, a carousel allows {MAX_CAROUSEL}")
+        raise PostError(f"{row['date']}: {len(files)} images, a carousel allows {MAX_CAROUSEL}")
     if any(is_video(f) for f in files) and len(files) > 1:
-        sys.exit(f"{row['date']}: a Reel is a single .mp4, don't mix it with other files")
+        raise PostError(f"{row['date']}: a Reel is a single .mp4, don't mix it with other files")
     return files
 
 
@@ -106,7 +133,7 @@ def wait_until_public(url, tries=20):
         if r.status_code == 200:
             return
         time.sleep(15)
-    sys.exit(f"Image never became public: {url}")
+    raise PostError(f"Image never became public: {url}")
 
 
 def wait_until_ready(creation_id, tries=30):
@@ -115,9 +142,9 @@ def wait_until_ready(creation_id, tries=30):
         if status == "FINISHED":
             return
         if status == "ERROR":
-            sys.exit(f"Instagram rejected media {creation_id}")
+            raise PostError(f"Instagram rejected media {creation_id}")
         time.sleep(5)
-    sys.exit(f"Media {creation_id} never finished processing")
+    raise PostError(f"Media {creation_id} never finished processing")
 
 
 def already_published(caption):
@@ -150,20 +177,40 @@ def publish(image_urls, caption):
 
 
 def resolve_account(account):
-    """Log in as `account`. Returns False (and posts nothing) if its token is missing or belongs to another account."""
+    """Log in as `account` and check the login can post. Raises PostError, and posts nothing, if it can't."""
     global IG_USER_ID, TOKEN
     TOKEN = os.environ.get(token_env(account), "")
-    label = f"@{account}" if account else "the main account"
     if not TOKEN:
-        print(f"::warning::No {token_env(account)} secret, so posts for {label} are waiting.")
-        return False
+        raise PostError(f"There is no {token_env(account)} secret.")
     me = api("GET", "me", fields="user_id,username")
-    if account and me["username"].lower() != account:
-        print(f"::error::{token_env(account)} belongs to @{me['username']}, not @{account}. Nothing posted for @{account}.")
-        return False
+    expected = account or MAIN_ACCOUNT
+    # Compared as secret names, which have _ in place of a dot.
+    if expected and token_env(me["username"]) != token_env(expected):
+        raise PostError(f"{token_env(account)} belongs to @{me['username']}, not @{expected}.")
     IG_USER_ID = str(me["user_id"])
-    print(f"Posting as @{me['username']}")
-    return True
+    # Reading this needs the publishing permission, so it fails for a login that can only read.
+    api("GET", f"{IG_USER_ID}/content_publishing_limit", fields="quota_usage")
+    return me["username"]
+
+
+def connected_accounts():
+    names = [k for k, v in os.environ.items() if (k == "IG_TOKEN" or k.startswith("IG_TOKEN_")) and v]
+    return sorted("" if n == "IG_TOKEN" else n.removeprefix("IG_TOKEN_").lower() for n in names)
+
+
+def check_logins(accounts):
+    """Test each login without posting. Returns the accounts that can post."""
+    good = []
+    for account in accounts:
+        try:
+            print(f"{token_env(account)} can post as @{resolve_account(account)}")
+            good.append(account)
+            clear(f"{label_of(account)} can't post")
+        except (PostError, requests.RequestException) as e:
+            report(f"{label_of(account)} can't post",
+                   f"Instagram won't let the poster in as {label_of(account)}, so its posts are waiting in the queue.\n\n"
+                   f"To fix it, make a new Instagram key and save it as `{token_env(account)}` (SETUP.md, \"Replace a key\").", e)
+    return good
 
 
 def post_row(rows, row):
@@ -180,7 +227,7 @@ def post_row(rows, row):
             save_rows(rows)
             git_push(f"thumbnail for {row['date']}")
     elif missing:
-        sys.exit(f"{row['date']}: image files not found: {missing}")
+        raise PostError(f"{row['date']}: image files not found: {missing}")
 
     image_urls = [f"{VIDEO_BASE_URL if is_video(f) else IMAGE_BASE_URL}/{f}" for f in files]
     print(f"Posting {row['date']}: {image_urls}")
@@ -201,32 +248,82 @@ def post_row(rows, row):
     row["media_id"] = media_id
     row["permalink"] = api("GET", media_id, fields="permalink").get("permalink", "")
     save_rows(rows)
+    save_last_posted(account_of(row))
     git_push(f"posted {row['date']}" + (f" to @{account_of(row)}" if account_of(row) else ""))
+
+
+def read_last_posted():
+    return json.loads(LAST_POSTED.read_text()) if LAST_POSTED.exists() else {}
+
+
+def save_last_posted(account):
+    days = {**read_last_posted(), account or "main": datetime.now(TZ).date().isoformat()}
+    LAST_POSTED.write_text(json.dumps(days, indent=2, sort_keys=True) + "\n")
+
+
+def due_rows(rows, now):
+    """The oldest due post of each account. The timer skips an account that already posted today."""
+    today = now.date().isoformat()
+    last = read_last_posted() if SCHEDULED else {}
+    first = {}
+    for r in rows:
+        account = account_of(r)
+        if r["date"] <= today and r["posted"].strip().lower() not in ("yes", "hold") and last.get(account or "main") != today:
+            first.setdefault(account, r)
+    return first
+
+
+def seconds_until_post_time(now):
+    hour, minute = map(int, POST_AT.split(":"))
+    return (now.replace(hour=hour, minute=minute, second=0, microsecond=0) - now).total_seconds()
+
+
+def gate():
+    """Tell the workflow whether to post, after waiting for POST_AT."""
+    now = datetime.now(TZ)
+    rows = load_rows()
+    due = due_rows(rows, now)
+    good = check_logins(sorted(set(connected_accounts()) | set(due)))
+    ready = [a for a in due if a in good]
+    wait = seconds_until_post_time(now)
+    go = bool(ready) and wait <= MAX_WAIT
+    if go and wait > 0:
+        print(f"{len(ready)} due. Waiting until {POST_AT} Miami time.", flush=True)
+        time.sleep(wait)
+    elif not ready:
+        print(f"Nothing to post on {now.date()}.")
+    elif not go:
+        print(f"{len(ready)} due, but {POST_AT} is more than {MAX_WAIT // 3600} hours away. A later run posts it.")
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"post={'true' if go else 'false'}\n")
 
 
 def main():
     if not DRY_RUN and not IMAGE_BASE_URL:
         sys.exit("Set IMAGE_BASE_URL (or DRY_RUN=1)")
 
+    now = datetime.now(TZ)
     rows = load_rows()
-    today = datetime.now(TZ).date().isoformat()
-    due = [r for r in rows if r["date"] <= today and r["posted"].strip().lower() != "yes"]
-    if DRY_RUN:                                   # a dry run also reports every connected account
-        global TOKEN
-        for name in sorted(k for k, v in os.environ.items() if (k == "IG_TOKEN" or k.startswith("IG_TOKEN_")) and v):
-            TOKEN = os.environ[name]
-            print(f"{name} is connected to @{api('GET', 'me', fields='user_id,username')['username']}")
-    if not due:
-        print(f"Nothing due on {today}.")
-        return
-    # One post per account per run, oldest first.
-    first = {}
-    for r in due:
-        first.setdefault(account_of(r), r)
+    first = due_rows(rows, now)
+    good = check_logins(sorted(set(first) | set(connected_accounts() if DRY_RUN else [])))
+    failed = (set(connected_accounts()) if DRY_RUN else set(first)) - set(good)
+    if not first:
+        print(f"Nothing due on {now.date()}.")
     for account, row in first.items():
-        if DRY_RUN or resolve_account(account):
+        if account not in good:
+            continue
+        name = f"The {row['date']} post for {label_of(account)} failed"
+        try:
+            resolve_account(account)
             post_row(rows, row)
+            clear(name)
+        except (PostError, requests.RequestException) as e:
+            failed.add(account)
+            report(name, f"\"{row['headline']}\" did not go out. The poster tries again on its next run.", e)
+    if failed:
+        sys.exit("Could not post for " + ", ".join(label_of(a) for a in sorted(failed)))
 
 
 if __name__ == "__main__":
-    main()
+    gate() if "--gate" in sys.argv else main()
