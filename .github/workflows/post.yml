@@ -2,7 +2,7 @@ name: Instagram autopost
 
 on:
   schedule:
-    # GitHub starts timers hours late (2 to 15 hours in Oct to Dec 2026), so one run a day can't hit
+    # GitHub starts timers hours late (2 to 21 hours in Oct to Dec 2026), so one run a day can't hit
     # a time. These start early; the first one to arrive on a day with a post waits until POST_AT.
     - cron: "23 7-23 * * *"
     - cron: "41 12 1,15 * *"
